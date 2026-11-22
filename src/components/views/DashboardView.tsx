@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, useMemo, useCallback, Suspense, memo } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react';
 import type { User } from '@supabase/auth-js';
 import { supabase } from '@/lib/supabase';
 import { ExpenseListItem, Category } from '@/types';
@@ -981,17 +981,14 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
       )}
 
       {/* Modal — lazy loaded */}
-      {showAddExpense && (
-        <Suspense fallback={null}>
-          <AddExpenseModal
-            user={user}
-            defaultCurrency={defaultCurrency}
-            onClose={() => { setShowAddExpense(false); setEditingExpense(null); }}
-            onSaved={() => reloadAfterMutation()}
-            editingExpense={editingExpense}
-          />
-        </Suspense>
-      )}
+      <AddExpenseModal
+        open={showAddExpense}
+        user={user}
+        defaultCurrency={defaultCurrency}
+        onClose={() => { setShowAddExpense(false); setEditingExpense(null); }}
+        onSaved={() => reloadAfterMutation()}
+        editingExpense={editingExpense}
+      />
     </div>
   );
 }

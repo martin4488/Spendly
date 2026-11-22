@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, Suspense, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type { User } from '@supabase/auth-js';
 import { supabase } from '@/lib/supabase';
 import { formatCurrency } from '@/lib/utils';
@@ -781,17 +781,14 @@ function DrillDownView({ user, drillDown, onBack, initialDate, initialMonth, now
         </>
       )}
 
-      {showExpenseModal && (
-        <Suspense fallback={null}>
-          <AddExpenseModal
-            user={user}
-            defaultCurrency={getDefaultCurrency() as CurrencyCode}
-            onClose={() => { setShowExpenseModal(false); setEditingExpense(null); }}
-            onSaved={() => { setShowExpenseModal(false); setEditingExpense(null); loadData(); }}
-            editingExpense={editingExpense}
-          />
-        </Suspense>
-      )}
+      <AddExpenseModal
+        open={showExpenseModal}
+        user={user}
+        defaultCurrency={getDefaultCurrency() as CurrencyCode}
+        onClose={() => { setShowExpenseModal(false); setEditingExpense(null); }}
+        onSaved={() => { setShowExpenseModal(false); setEditingExpense(null); loadData(); }}
+        editingExpense={editingExpense}
+      />
     </div>
   );
 }

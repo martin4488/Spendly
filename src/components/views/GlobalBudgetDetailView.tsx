@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, useMemo, useCallback, Suspense } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import type { User } from '@supabase/auth-js';
 import { supabase } from '@/lib/supabase';
 import { formatCurrency } from '@/lib/utils';
@@ -752,20 +752,17 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
         </div>
       )}
 
-      {showExpenseModal && (
-        <Suspense fallback={null}>
-          <AddExpenseModal
-            user={user}
-            defaultCurrency={defaultCurrency as any}
-            onClose={() => { setShowExpenseModal(false); setEditingExpense(null); }}
-            onSaved={() => {
-              monthCache.current.clear();
-              loadMonthData(currentMonth);
-            }}
-            editingExpense={editingExpense}
-          />
-        </Suspense>
-      )}
+      <AddExpenseModal
+        open={showExpenseModal}
+        user={user}
+        defaultCurrency={defaultCurrency as any}
+        onClose={() => { setShowExpenseModal(false); setEditingExpense(null); }}
+        onSaved={() => {
+          monthCache.current.clear();
+          loadMonthData(currentMonth);
+        }}
+        editingExpense={editingExpense}
+      />
     </div>
   );
 }

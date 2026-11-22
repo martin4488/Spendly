@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, useMemo, Suspense } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import type { User } from '@supabase/auth-js';
 import { supabase } from '@/lib/supabase';
 import { formatCurrency } from '@/lib/utils';
@@ -957,20 +957,17 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
         </div>
       )}
 
-      {showExpenseModal && (
-        <Suspense fallback={null}>
-          <AddExpenseModal
-            user={user}
-            // Not `budget.currency`: nothing ever sets it, so every budget carries
-            // the column's default ('USD') and the modal converted into dollars —
-            // which then got stored as the user's own currency.
-            defaultCurrency={getDefaultCurrency() as CurrencyCode}
-            onClose={() => { setShowExpenseModal(false); setEditingExpense(null); }}
-            onSaved={() => { periodCache.current.clear(); loadPeriodData(currentPeriodIndex); onRefresh(); }}
-            editingExpense={editingExpense}
-          />
-        </Suspense>
-      )}
+      <AddExpenseModal
+        open={showExpenseModal}
+        user={user}
+        // Not `budget.currency`: nothing ever sets it, so every budget carries
+        // the column's default ('USD') and the modal converted into dollars —
+        // which then got stored as the user's own currency.
+        defaultCurrency={getDefaultCurrency() as CurrencyCode}
+        onClose={() => { setShowExpenseModal(false); setEditingExpense(null); }}
+        onSaved={() => { periodCache.current.clear(); loadPeriodData(currentPeriodIndex); onRefresh(); }}
+        editingExpense={editingExpense}
+      />
     </div>
   );
 }

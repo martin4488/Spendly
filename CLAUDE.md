@@ -67,6 +67,8 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=...
 
 **Single-page shell pattern:** The entire authenticated UI lives in `AppShell` ([src/components/AppShell.tsx](src/components/AppShell.tsx)), which owns a `Tab` state and conditionally renders the active view. Navigation is done by calling `setActiveTab()` — there is no client-side router. All views are lazy-loaded via `React.lazy`.
 
+**The add-expense modal is pre-mounted** ([LazyAddExpenseModal](src/components/LazyAddExpenseModal.tsx)): views render `<AddExpenseModal open={…}>` unconditionally, never `{show && <AddExpenseModal/>}`. Once the app is idle a hidden instance is mounted off-screen on its own compositor layer, so opening it for a new expense is a transform, not a mount (~45 ms → ~7 ms at 4× CPU with 80 categories). It's replaced on idle after each close; edits and opens before it's ready mount a fresh one as before. Don't hide it with `visibility`/`pointer-events` — they're inherited and restyle every tile on open.
+
 **Boot flow** ([src/app/page.tsx](src/app/page.tsx)):
 1. Reads `localStorage['spendly-auth']` synchronously to avoid a loading flash for returning users.
 2. Calls the `get_boot_data` Supabase RPC which returns user settings, recent expenses, monthly chart totals, and categories in one round-trip.
