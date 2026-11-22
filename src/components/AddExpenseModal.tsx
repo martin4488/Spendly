@@ -7,8 +7,8 @@ import { Category } from '@/types';
 import { CURRENCIES, convertCurrency, ensureRates, formatWithCurrency, CurrencyCode } from '@/lib/currency';
 import { CATEGORY_ICONS, CATEGORY_COLORS } from '@/lib/utils';
 import { X, Calendar, Delete, ChevronDown, Search, Settings, ArrowLeft, Check } from 'lucide-react';
-import CategoryIcon from '@/components/ui/CategoryIcon';
-import { getIconComponent } from '@/lib/iconComponents';
+import CategoryIcon, { provideIconRegistry } from '@/components/ui/CategoryIcon';
+import * as iconComponents from '@/lib/iconComponents';
 import { deriveChildColor } from '@/lib/colorUtils';
 import { todayStr, yesterdayStr } from '@/lib/dateUtils';
 
@@ -33,6 +33,11 @@ import { getCategories, getCategoriesSync, invalidateCategories, onCategoriesCha
 import { toast } from '@/lib/toast';
 import { enqueueExpense, flushQueue, newExpenseId } from '@/lib/offlineQueue';
 import { noteLocalWrite } from '@/lib/localWrites';
+
+const { getIconComponent } = iconComponents;
+// This chunk already carries the icon registry; hand it to CategoryIcon so the
+// picker's tiles paint with their glyphs on the very first frame.
+provideIconRegistry(iconComponents);
 
 const MONTHS_SHORT_ES = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
 

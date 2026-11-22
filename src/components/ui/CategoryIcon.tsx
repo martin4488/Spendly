@@ -34,6 +34,18 @@ function loadRegistry(): Promise<void> {
 
 if (typeof window !== 'undefined') loadRegistry();
 
+/**
+ * Hand over the registry from a chunk that imports it statically (the
+ * add-expense modal), so icons there render their glyph on the first frame
+ * instead of waiting a tick for the dynamic import's promise to resolve.
+ */
+export function provideIconRegistry(mod: { getIconComponent: (key: string) => LucideIcon }) {
+  if (registry) return;
+  registry = mod;
+  waiters.forEach(fn => fn());
+  waiters.clear();
+}
+
 /** Re-render once the icon registry is available. No-op if it already is. */
 function useIconRegistry(): typeof registry {
   const [, bump] = useState(0);
@@ -74,6 +86,10 @@ const roundedMap = {
 
 function CategoryIconInner({ icon, color, size = 36, iconSize, className = '', rounded = 'lg' }: CategoryIconProps) {
   const icons = useIconRegistry();
+  // Fade the glyph in only when it actually arrived late. Animating it on every
+  // mount made the whole add-expense picker look like it loaded for 150 ms on
+  // each open, even with everything already in memory.
+  const [lateGlyph] = useState(() => !registry);
   const Icon = icons?.getIconComponent(icon);
   const iSize = iconSize ?? Math.round(size * 0.5);
   const gradientEnd = useMemo(() => lightenHex(color, 40), [color]);
@@ -88,7 +104,7 @@ function CategoryIconInner({ icon, color, size = 36, iconSize, className = '', r
       }}
     >
       {Icon && (
-        <Icon size={iSize} color="white" strokeWidth={1.8} style={{ animation: 'iconFadeIn 0.15s ease-out' }} />
+        <Icon size={iSize} color="white" strokeWidth={1.8} style={lateGlyph ? { animation: 'iconFadeIn 0.15s ease-out' } : undefined} />
       )}
     </div>
   );
