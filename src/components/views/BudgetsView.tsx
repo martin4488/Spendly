@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { User } from '@supabase/auth-js';
 import { supabase } from '@/lib/supabase';
 import { formatCurrency } from '@/lib/utils';
@@ -16,6 +16,8 @@ import { CatNode, buildTree, flattenTree, allDescendantIds } from '@/lib/categor
 import { getCategories, getCategoriesSync } from '@/lib/categoryCache';
 import { useSyncOnForeground } from '@/lib/useSyncOnForeground';
 import { toast } from '@/lib/toast';
+import { must } from '@/lib/must';
+import { onExpensesChanged } from '@/lib/expenseEvents';
 import { confirmDialog } from '@/lib/confirm';
 import OfflineState from '@/components/ui/OfflineState';
 import { readViewCache, writeViewCache, isViewCacheFresh } from '@/lib/viewCache';
@@ -258,9 +260,10 @@ async function fetchBudgetsSnapshotFallback(
 
 // Warm the Budgets snapshot during boot idle → instant first visit.
 export async function prefetchBudgets(userId: string): Promise<void> {
+  const startedAt = Date.now();
   try {
     const snap = await fetchBudgetsSnapshot(userId);
-    if (snap) writeViewCache<BudgetsSnapshot>(BUDGETS_CACHE, userId, snap);
+    if (snap) writeViewCache<BudgetsSnapshot>(BUDGETS_CACHE, userId, snap, startedAt);
   } catch { /* offline / error — leave any existing snapshot untouched */ }
 }
 
@@ -317,8 +320,14 @@ export default function BudgetsView({ user, onOpenBudget, onOpenGlobalBudget }: 
   // or a realtime expense change lands. Silent (no spinner) so the list doesn't flash.
   useSyncOnForeground(user.id, () => loadData(true));
 
+  // A queued expense that syncs while this screen is open.
+  const loadDataRef = useRef(loadData);
+  loadDataRef.current = loadData;
+  useEffect(() => onExpensesChanged(() => { loadDataRef.current(true); }), []);
+
   async function loadData(silent = false) {
     if (!silent) setLoading(true);
+    const startedAt = Date.now();
     try {
       const snap = await fetchBudgetsSnapshot(user.id);
       if (!snap) {
@@ -337,7 +346,7 @@ export default function BudgetsView({ user, onOpenBudget, onOpenGlobalBudget }: 
       setGlobalAccumulated(snap.globalAccumulated);
       setGlobalAccumMonths(snap.globalAccumMonths);
       setLoading(false);
-      writeViewCache<BudgetsSnapshot>(BUDGETS_CACHE, user.id, snap);
+      writeViewCache<BudgetsSnapshot>(BUDGETS_CACHE, user.id, snap, startedAt);
     } catch (err) { console.error(err); if (!silent) setLoading(false); }
   }
 
@@ -364,24 +373,29 @@ export default function BudgetsView({ user, onOpenBudget, onOpenGlobalBudget }: 
       let budgetId: string;
       const today = format(new Date(), 'yyyy-MM-dd');
       if (editingBudget) {
-        await supabase.from('budgets').update(budgetData).eq('id', editingBudget.id);
+        must(await supabase.from('budgets').update(budgetData).eq('id', editingBudget.id));
         budgetId = editingBudget.id;
-        const { data: futurePeriods } = await supabase
-          .from('budget_periods').select('id, amount').eq('budget_id', budgetId).gte('period_start', today);
+        const { data: futurePeriods } = must(await supabase
+          .from('budget_periods').select('id, amount').eq('budget_id', budgetId).gte('period_start', today));
         if (futurePeriods && futurePeriods.length > 0) {
           const toUpdate = (futurePeriods as any[])
             .filter(p => p.amount == null || p.amount === editingBudget.amount)
             .map(p => p.id);
           if (toUpdate.length > 0)
-            await supabase.from('budget_periods').update({ amount: newAmount }).in('id', toUpdate);
+            must(await supabase.from('budget_periods').update({ amount: newAmount }).in('id', toUpdate));
         }
       } else {
-        const { data } = await supabase.from('budgets').insert(budgetData).select().single();
+        const { data } = must(await supabase.from('budgets').insert(budgetData).select().single());
         budgetId = data.id;
         if (selectedCatIds.size > 0) {
-          await supabase.from('budget_category_periods').insert(
+          const { error } = await supabase.from('budget_category_periods').insert(
             Array.from(selectedCatIds).map(cid => ({ budget_id: budgetId, category_id: cid, valid_from: startDate, valid_to: null }))
           );
+          if (error) {
+            // Half a budget is worse than none: retrying would leave two.
+            await supabase.from('budgets').delete().eq('id', budgetId);
+            throw error;
+          }
         }
       }
       setShowForm(false);

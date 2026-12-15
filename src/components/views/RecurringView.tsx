@@ -17,6 +17,9 @@ import SwipeableRow from '@/components/SwipeableRow';
 import Amount from '@/components/ui/Amount';
 import OfflineState from '@/components/ui/OfflineState';
 import { todayStr } from '@/lib/dateUtils';
+import { toast } from '@/lib/toast';
+import { must } from '@/lib/must';
+import { notifyExpensesChanged } from '@/lib/expenseEvents';
 
 // Warm the Recurring snapshot during boot idle so the first visit is instant.
 // Called from AppShell once the chunk is loaded; safe to fail silently.
@@ -138,30 +141,41 @@ export default function RecurringView({ user }: { user: User }) {
     };
     try {
       if (editingId) {
-        await supabase.from('recurring_expenses').update(data).eq('id', editingId);
-        await supabase
+        must(await supabase.from('recurring_expenses').update(data).eq('id', editingId));
+        must(await supabase
           .from('expenses')
           .delete()
           .eq('recurring_id', editingId)
           .eq('is_recurring', true)
-          .gt('date', today);
+          .gt('date', today));
       } else {
-        await supabase.from('recurring_expenses').insert(data);
+        must(await supabase.from('recurring_expenses').insert(data));
       }
-      await supabase.rpc('generate_recurring_expenses', { p_user_id: user.id });
+      const { error: genError } = await supabase.rpc('generate_recurring_expenses', { p_user_id: user.id });
+      if (genError) {
+        // It IS saved; only its expenses are missing. Lift the once-a-day
+        // throttle so the next launch generates them.
+        try { localStorage.removeItem(`spendly_recurring_run_${user.id}`); } catch {}
+        toast('Gasto fijo guardado. Sus gastos se van a generar la próxima vez que abras la app.', 'info');
+      }
+      notifyExpensesChanged();
       setShowForm(false);
       loadData();
-    } catch (err) { console.error(err); }
+    } catch (err) {
+      console.error(err);
+      toast('No se pudo guardar el gasto fijo. Reintentá.');
+    }
     finally { setSaving(false); }
   }
 
   // Soft delete: deactivate only
   async function handleDelete(id: string) {
     const today = todayStr();
-    await supabase
+    const { error } = await supabase
       .from('recurring_expenses')
       .update({ is_active: false, end_date: today })
       .eq('id', id);
+    if (error) { toast('No se pudo eliminar el gasto fijo. Reintentá.'); return; }
     setItems(prev => prev.filter(i => i.id !== id));
   }
 
@@ -243,9 +257,9 @@ export default function RecurringView({ user }: { user: User }) {
     if (!newCatName) return;
     setSavingCat(true);
     try {
-      const { data } = await supabase.from('categories')
+      const { data } = must(await supabase.from('categories')
         .insert({ user_id: user.id, name: newCatName, icon: newCatIcon, color: newCatColor, parent_id: newCatParentId })
-        .select().single();
+        .select().single());
       if (data) {
         invalidateCategories();
         const catsMap = await getCategories(user.id);
@@ -256,7 +270,10 @@ export default function RecurringView({ user }: { user: User }) {
         setShowCategoryPicker(false);
         setSearchQuery('');
       }
-    } catch (err) { console.error(err); }
+    } catch (err) {
+      console.error(err);
+      toast('No se pudo crear la categoría. Reintentá.');
+    }
     finally { setSavingCat(false); }
   }
 

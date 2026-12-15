@@ -33,6 +33,7 @@ import { getCategories, getCategoriesSync, invalidateCategories, onCategoriesCha
 import { toast } from '@/lib/toast';
 import { enqueueExpense, flushQueue, newExpenseId } from '@/lib/offlineQueue';
 import { noteLocalWrite } from '@/lib/localWrites';
+import { notifyExpensesChanged } from '@/lib/expenseEvents';
 
 const { getIconComponent } = iconComponents;
 // This chunk already carries the icon registry; hand it to CategoryIcon so the
@@ -121,15 +122,22 @@ export default function AddExpenseModal({ user, defaultCurrency, onClose, onSave
     return map ? catStateFrom(map) : EMPTY_CATS;
   });
   const { flat: categories, map: categoriesById, roots } = cats;
-  const [amountStr, setAmountStr] = useState(
-    editingExpense ? String(editingExpense.original_amount || editingExpense.amount) : ''
-  );
+  // What the form opens with: the amount as it was typed, in its own currency.
+  const [initial] = useState(() => {
+    const code = editingExpense?.original_currency as CurrencyCode | null | undefined;
+    const foreign = !!code && code in CURRENCIES && !!editingExpense?.original_amount;
+    return {
+      currency: foreign ? code! : defaultCurrency,
+      amountStr: editingExpense ? String(Number(foreign ? editingExpense.original_amount : editingExpense.amount)) : '',
+    };
+  });
+  const [amountStr, setAmountStr] = useState(initial.amountStr);
   const [description, setDescription] = useState(editingExpense?.description || '');
   const [categoryId, setCategoryId] = useState(editingExpense?.category_id || '');
   // `toISOString()` da la fecha en UTC: en UTC-3, a partir de las 21:00 un gasto
   // nuevo nacía fechado al día siguiente. La fecha es del calendario local.
   const [date, setDate] = useState(editingExpense?.date || todayStr());
-  const [currency, setCurrency] = useState<CurrencyCode>((editingExpense?.original_currency as CurrencyCode) || defaultCurrency);
+  const [currency, setCurrency] = useState<CurrencyCode>(initial.currency);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showCategoryPicker, setShowCategoryPicker] = useState(!editingExpense);
   // A new expense opens straight onto the picker, and sliding it up from
@@ -189,7 +197,12 @@ export default function AddExpenseModal({ user, defaultCurrency, onClose, onSave
 
   const amt = parseFloat(amountStr) || 0;
   const isOtherCurrency = currency !== defaultCurrency;
-  const convertedAmount = isOtherCurrency ? convertCurrency(amt, currency, defaultCurrency) : null;
+  // Editing the note or the date of a foreign expense must not re-price it: while
+  // the money is untouched, the amount stored back then stands.
+  const moneyUntouched = !!editingExpense && currency === initial.currency && amt === parseFloat(initial.amountStr);
+  const convertedAmount = !isOtherCurrency ? null
+    : moneyUntouched ? Number(editingExpense!.amount)
+    : convertCurrency(amt, currency, defaultCurrency);
 
   // Boot pre-fetches the rates, but the cache can still be cold here (expired,
   // wiped, or a boot that ran offline). Warm it as soon as a foreign currency is
@@ -295,7 +308,11 @@ export default function AddExpenseModal({ user, defaultCurrency, onClose, onSave
     if (!amtLocal || amtLocal <= 0 || !categoryId) return;
     setSaving(true);
     let finalAmount = amtLocal, originalCurrency: string | null = null, originalAmount: number | null = null;
-    if (isOtherCurrency) {
+    if (moneyUntouched) {
+      finalAmount = Number(editingExpense!.amount);
+      originalCurrency = editingExpense!.original_currency ?? null;
+      originalAmount = editingExpense!.original_amount ?? null;
+    } else if (isOtherCurrency) {
       // A missing rate used to fall through with `finalAmount = amtLocal` and no
       // `original_currency`, so 1000 ARS was stored as 1000 EUR and nothing on
       // screen said so. Refuse the save instead — the amount is unrecoverable
@@ -318,6 +335,7 @@ export default function AddExpenseModal({ user, defaultCurrency, onClose, onSave
         noteLocalWrite(editingExpense.id);
         const { error } = await supabase.from('expenses').update(data).eq('id', editingExpense.id);
         if (error) throw error;
+        notifyExpensesChanged();
         onSaved(); onClose();
       } catch (err) {
         console.error(err);

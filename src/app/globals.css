@@ -53,12 +53,12 @@ body {
 
 /* Smooth transitions */
 .page-transition {
-  animation: fadeIn 0.2s ease-out;
+  animation: fadeIn 0.1s ease-out;
 }
 
 @keyframes fadeIn {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 /* Category glyphs arrive with their (deferred) icon chunk — fade instead of pop. */
@@ -83,6 +83,12 @@ input, select, textarea {
 
 input[type="date"]::-webkit-calendar-picker-indicator {
   filter: invert(1);
+}
+
+/* Days off-screen aren't laid out or painted until scrolled near. The inline
+   `contain-intrinsic-size` next to it keeps the scrollbar honest meanwhile. */
+.day-group {
+  content-visibility: auto;
 }
 
 @layer utilities {

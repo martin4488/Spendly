@@ -263,6 +263,7 @@ async function fetchYearData(userId: string, yr: number, prevYr: number | null, 
 // Warm the Reflect snapshot (current year) during boot idle → instant first visit.
 export async function prefetchReflect(userId: string): Promise<void> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const startedAt = Date.now();
   try {
     const now = new Date();
     const cy = now.getFullYear();
@@ -273,7 +274,7 @@ export async function prefetchReflect(userId: string): Promise<void> {
     ]);
     writeViewCache<ReflectSnapshot>(REFLECT_CACHE, userId, {
       year: cy, currentMonth: cm, availableYears: years, yearData: { [cy]: yd },
-    });
+    }, startedAt);
   } catch { /* offline / no data — leave any existing snapshot untouched */ }
 }
 
@@ -317,6 +318,7 @@ export default function ReflectView({ user }: Props) {
     }
     setOffline(false);
     if (!silent) setLoading(true);
+    const startedAt = Date.now();
     try {
       // Both at once: the years list only decided whether to ask for last year,
       // and a year without spend yields no comparison anyway (see fetchYearData),
@@ -333,7 +335,7 @@ export default function ReflectView({ user }: Props) {
       });
       writeViewCache<ReflectSnapshot>(REFLECT_CACHE, user.id, {
         year: cy, currentMonth: cm, availableYears: years, yearData: { [cy]: yd },
-      });
+      }, startedAt);
     } catch (err) { console.error(err); if (!silent) setOffline(true); }
     finally { setLoading(false); }
   }

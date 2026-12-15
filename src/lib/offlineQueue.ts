@@ -12,9 +12,10 @@
  * Robustness details:
  *  - Client-generated id → the optimistic row is stable and dedups against the
  *    Realtime echo once the insert lands.
- *  - Transient failure (fetch rejects → still offline) keeps the item and stops,
- *    retrying later. Permanent failure (server responds with an error) drops the
- *    item and notifies, so one bad row can't block the queue forever.
+ *  - postgrest-js does NOT reject when the network fails: it resolves with
+ *    `{ error, status: 0 }`, same shape as a server error. So an item is dropped
+ *    only when Postgres itself refused the row (see `isPermanentRejection`);
+ *    anything else — no signal, 5xx, expired token — keeps it for a retry.
  *  - A duplicate-key error (23505) means the row already synced (e.g. the app
  *    closed after insert but before dequeue) → treated as success, silently.
  */
@@ -22,6 +23,7 @@
 import { supabase } from './supabase';
 import { toast } from './toast';
 import { noteLocalWrite } from './localWrites';
+import { notifyExpensesChanged } from './expenseEvents';
 
 const KEY = 'spendly_pending_expenses';
 
@@ -45,6 +47,31 @@ const listeners = new Set<Listener>();
 const syncedListeners = new Set<SyncedListener>();
 let flushChain: Promise<void> = Promise.resolve();
 let autoFlushStarted = false;
+
+const RETRY_MIN_MS = 15_000;
+const RETRY_MAX_MS = 120_000;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryDelay = RETRY_MIN_MS;
+
+/**
+ * Did the database look at this row and refuse it? Only SQLSTATE classes 22 (bad
+ * data) and 23 (constraint), and 42501 (RLS), say so. Dropping the row loses the
+ * user's expense, so everything unrecognised counts as "try again later".
+ */
+function isPermanentRejection(error: { code?: string }): boolean {
+  return /^(22|23)[0-9A-Z]{3}$/.test(error.code || '') || error.code === '42501';
+}
+
+/**
+ * With bad signal the browser still says it's online, so no `online` event ever
+ * comes to retry the flush. Poll, backing off, for as long as something waits.
+ */
+function scheduleRetry(): void {
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  if (read().length === 0) { retryDelay = RETRY_MIN_MS; return; }
+  retryTimer = setTimeout(() => { retryTimer = null; flushQueue(); }, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+}
 
 function read(): PendingExpense[] {
   try {
@@ -110,7 +137,7 @@ export function newExpenseId(): string {
  * was added) resolved before the row was sent.
  */
 export function flushQueue(): Promise<void> {
-  flushChain = flushChain.then(flushOnce).catch(console.error);
+  flushChain = flushChain.then(flushOnce).catch(console.error).then(scheduleRetry);
   return flushChain;
 }
 
@@ -140,39 +167,37 @@ async function flushOnce(): Promise<void> {
   // cada uno). Si el lote falla por lo que sea, se cae al bucle de a uno, que
   // es el que sabe distinguir duplicado de rechazo real.
   if (queued.length > 1) {
-    try {
-      const rows = queued.map(({ queued_at, ...row }) => row);
-      const { error } = await supabase.from('expenses').insert(rows);
-      if (!error) {
-        notifySynced(queued);
-        const done = new Set(queued.map(e => e.id));
-        write(read().filter(e => !done.has(e.id)));
-        return;
-      }
-    } catch {
-      // Red caída: sigue todo encolado, se reintenta después.
+    const rows = queued.map(({ queued_at, ...row }) => row);
+    const { error, status } = await supabase.from('expenses').insert(rows);
+    if (!error) {
+      notifySynced(queued);
+      const done = new Set(queued.map(e => e.id));
+      write(read().filter(e => !done.has(e.id)));
+      notifyExpensesChanged();
       return;
     }
+    // Red caída: sigue todo encolado, se reintenta después.
+    if (status === 0) return;
   }
 
+  let synced = false;
   for (const item of mine(read())) {
     const { queued_at, ...row } = item;
-    try {
-      const { error } = await supabase.from('expenses').insert(row);
-      if (error && (error as { code?: string }).code !== '23505') {
-        // Server responded with a real rejection (not a duplicate) → permanent.
-        console.error('Pending expense rejected, dropping:', error);
-        toast('Un gasto pendiente no se pudo sincronizar y fue descartado.');
-      } else {
-        notifySynced([item]);
-      }
-      // success OR duplicate (already synced) OR permanent rejection → remove it
-      write(read().filter((e) => e.id !== item.id));
-    } catch {
-      // fetch rejected → still offline. Keep this item and the rest; retry later.
-      break;
+    const { error, status } = await supabase.from('expenses').insert(row);
+    // 23505 = duplicate id: it had already landed and only the answer was lost.
+    if (!error || error.code === '23505') {
+      notifySynced([item]);
+      synced = true;
+    } else if (isPermanentRejection(error)) {
+      console.error('Pending expense rejected, dropping:', error);
+      toast('Un gasto pendiente no se pudo sincronizar y fue descartado.');
+    } else {
+      if (status === 0) break; // no network: the rest would fail too
+      continue;
     }
+    write(read().filter((e) => e.id !== item.id));
   }
+  if (synced) notifyExpensesChanged();
 }
 
 /**

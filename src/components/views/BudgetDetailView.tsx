@@ -14,7 +14,9 @@ import type { BudgetPeriod } from './BudgetsView';
 import Amount from '@/components/ui/Amount';
 import CategoryIcon from '@/components/ui/CategoryIcon';
 import { CatNode, buildTree, flattenTree, allDescendantIds } from '@/lib/categoryTree';
-import { getCategories } from '@/lib/categoryCache';
+import { getCategories, getCategoriesSync } from '@/lib/categoryCache';
+import { must } from '@/lib/must';
+import { readViewCache, writeViewCache, clearViewCache, markViewCachesStale } from '@/lib/viewCache';
 import { toast } from '@/lib/toast';
 import { confirmDialog } from '@/lib/confirm';
 import { todayStr as localToday, yesterdayStr } from '@/lib/dateUtils';
@@ -35,6 +37,8 @@ interface ExpenseRow {
   description: string;
   amount: number;
   category_id: string | null;
+  original_currency?: string | null;
+  original_amount?: number | null;
 }
 
 interface CatSpend {
@@ -96,10 +100,39 @@ function getCatIdsForDate(bcpRows: BcPeriodRow[], date: string, childIndex: Chil
   return expandCatIds(active, childIndex);
 }
 
+interface PeriodData {
+  expenses: ExpenseRow[];
+  total: number;
+  catSpending: CatSpend[];
+}
+
+/** Last seen state of a budget, as it opens: painted first, refreshed behind. */
+interface DetailSnapshot {
+  periods: BudgetPeriod[];
+  bcpRows: BcPeriodRow[];
+  periodId: string;
+  data: PeriodData;
+}
+
+const detailCacheKey = (budgetId: string) => `budget-detail-${budgetId}`;
+
+/** Where the view opens: the requested period, or the most recent one. */
+function openingIndex(periods: BudgetPeriod[], initialPeriodId: string): number {
+  return Math.max(0, periods.findIndex(p => p.id === initialPeriodId));
+}
+
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
 export default function BudgetDetailView({ user, budget, initialPeriodId, onBack, onRefresh }: Props) {
-  const [periods, setPeriods] = useState<BudgetPeriod[]>([]);
-  const [currentPeriodIndex, setCurrentPeriodIndex] = useState(0);
-  const [allCats, setAllCats] = useState<Category[]>([]);
+  // Only usable if it was left on the period we're opening.
+  const [snap] = useState(() => {
+    const s = readViewCache<DetailSnapshot>(detailCacheKey(budget.id), user.id);
+    return s && s.periods[openingIndex(s.periods, initialPeriodId)]?.id === s.periodId ? s : null;
+  });
+  const [periods, setPeriods] = useState<BudgetPeriod[]>(snap?.periods ?? []);
+  const [currentPeriodIndex, setCurrentPeriodIndex] = useState(snap ? openingIndex(snap.periods, initialPeriodId) : 0);
+  const catsMapRef = useRef(getCategoriesSync(user.id));
+  const [allCats, setAllCats] = useState<Category[]>(() => Array.from(catsMapRef.current?.values() ?? []));
   // O(1) lookup map derived from allCats — replaces allCats.find() in render hot path
   const catsById = useMemo(() => {
     const m = new Map<string, Category>();
@@ -108,14 +141,20 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
   }, [allCats]);
   const childIndex = useMemo(() => buildChildIndex(allCats), [allCats]);
   // All bcp rows for this budget — loaded once, used to derive per-period cat ids
-  const [bcpRows, setBcpRows] = useState<BcPeriodRow[]>([]);
+  const [bcpRows, setBcpRows] = useState<BcPeriodRow[]>(snap?.bcpRows ?? []);
 
-  const periodCache = useRef<Map<string, { expenses: ExpenseRow[]; total: number; catSpending: CatSpend[] }>>(new Map());
+  const periodCache = useRef<Map<string, PeriodData>>(new Map());
+  // Which period's numbers are on screen, and the latest one asked for: with quick
+  // swipes a slow answer used to land under another period's title.
+  const shownPeriodRef = useRef<string | null>(snap?.periodId ?? null);
+  const loadSeqRef = useRef(0);
+  const viewedRef = useRef<string | undefined>(undefined);
+  viewedRef.current = periods[currentPeriodIndex]?.id;
 
-  const [expenses, setExpenses] = useState<ExpenseRow[]>([]);
-  const [catSpending, setCatSpending] = useState<CatSpend[]>([]);
-  const [totalSpent, setTotalSpent] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [expenses, setExpenses] = useState<ExpenseRow[]>(snap?.data.expenses ?? []);
+  const [catSpending, setCatSpending] = useState<CatSpend[]>(snap?.data.catSpending ?? []);
+  const [totalSpent, setTotalSpent] = useState(snap?.data.total ?? 0);
+  const [loading, setLoading] = useState(!snap);
   const [error, setError] = useState<string | null>(null);
 
   // History
@@ -134,7 +173,7 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
   const [editCatIds, setEditCatIds] = useState<Set<string>>(new Set());
   const [showEditCatPicker, setShowEditCatPicker] = useState(false);
   const [editCatSearch, setEditCatSearch] = useState('');
-  const [allRoots, setAllRoots] = useState<CatNode[]>([]);
+  const allRoots = useMemo<CatNode[]>(() => buildTree(allCats), [allCats]);
   const [saving, setSaving] = useState(false);
 
   // Expense editing
@@ -155,13 +194,23 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
     }
   }, [currentPeriodIndex, periods, bcpRows, allCats]);
 
+  // Written once everything on screen is fresh: the periods and the expenses
+  // arrive separately, and the snapshot has to be of both.
+  const freshRef = useRef(false);
+  useEffect(() => {
+    const opening = periods[openingIndex(periods, initialPeriodId)];
+    const data = opening && periodCache.current.get(opening.id);
+    if (!freshRef.current || !data) return;
+    writeViewCache<DetailSnapshot>(detailCacheKey(budget.id), user.id, { periods, bcpRows, periodId: opening.id, data });
+  }, [periods, bcpRows, expenses, budget.id, user.id, initialPeriodId]);
+
   async function init() {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setLoading(false);
-      setError('Sin conexión. Reconectá para ver este presupuesto.');
+      if (!snap) setError('Sin conexión. Reconectá para ver este presupuesto.');
       return;
     }
-    setLoading(true);
+    if (!snap) setLoading(true);
     setError(null);
     periodCache.current.clear();
     try {
@@ -186,17 +235,27 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
         valid_to: r.valid_to,
       }));
 
-      setAllCats(cats);
-      setAllRoots(buildTree(cats));
-      setBcpRows(rows);
-      setPeriods(periodsData || []);
-
-      const idx = (periodsData || []).findIndex((p: BudgetPeriod) => p.id === initialPeriodId);
-      setCurrentPeriodIndex(idx >= 0 ? idx : 0);
+      // Unchanged data keeps its identity: new references would send the effect
+      // above for the period's expenses a second time.
+      const fresh = (periodsData || []) as BudgetPeriod[];
+      freshRef.current = true;
+      if (catsMapRef.current !== catsMap) {
+        catsMapRef.current = catsMap;
+        periodCache.current.clear();
+        setAllCats(cats);
+      }
+      if (!sameJson(rows, bcpRows)) {
+        periodCache.current.clear();
+        setBcpRows(rows);
+      }
+      setPeriods(prev => (sameJson(prev, fresh) ? prev : fresh));
+      // Painted from the snapshot, the user may have moved on already: stay there.
+      setCurrentPeriodIndex(openingIndex(fresh, viewedRef.current ?? initialPeriodId));
+      // Nothing for the effect to load, so nothing else would stop the spinner.
+      if (fresh.length === 0 || rows.length === 0 || cats.length === 0) setLoading(false);
     } catch (err) {
       console.error(err);
-      setError('No se pudieron cargar los datos');
-    } finally {
+      if (!snap) setError('No se pudieron cargar los datos');
       setLoading(false);
     }
   }
@@ -204,13 +263,20 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
   async function loadPeriodData(index: number) {
     if (periods.length === 0 || bcpRows.length === 0) return;
     const period = periods[index];
+    if (!period) return;
+    const seq = ++loadSeqRef.current;
+    const show = (d: PeriodData) => {
+      shownPeriodRef.current = period.id;
+      setExpenses(d.expenses);
+      setTotalSpent(d.total);
+      setCatSpending(d.catSpending);
+      setError(null);
+      setLoading(false);
+    };
 
     const cached = periodCache.current.get(period.id);
     if (cached) {
-      setExpenses(cached.expenses);
-      setTotalSpent(cached.total);
-      setCatSpending(cached.catSpending);
-      setEditAmount(String(period.amount ?? budget.amount));
+      show(cached);
       return;
     }
 
@@ -218,18 +284,18 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
     const periodCatSet = getCatIdsForDate(bcpRows, period.period_start, childIndex);
     const periodCatIds = Array.from(periodCatSet);
     if (periodCatIds.length === 0) {
-      setExpenses([]);
-      setTotalSpent(0);
-      setCatSpending([]);
-      setEditAmount(String(period.amount ?? budget.amount));
+      show({ expenses: [], total: 0, catSpending: [] });
       return;
     }
 
-    setLoading(true);
+    // Already showing this period (snapshot, or a reload after an edit): swap the
+    // numbers when they arrive, no spinner.
+    const painted = shownPeriodRef.current === period.id;
+    setLoading(!painted);
     try {
       const { data: expData, error: expError } = await supabase
         .from('expenses')
-        .select('id, amount, description, date, category_id')
+        .select('id, amount, description, date, category_id, original_currency, original_amount')
         .eq('user_id', user.id)
         .in('category_id', periodCatIds)
         .gte('date', period.period_start)
@@ -241,6 +307,7 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
       const exps: ExpenseRow[] = (expData || []).map((e: any) => ({
         id: e.id, date: e.date, description: e.description,
         amount: Number(e.amount), category_id: e.category_id,
+        original_currency: e.original_currency, original_amount: e.original_amount,
       }));
       const total = exps.reduce((s, e) => s + e.amount, 0);
       const spendByCat: Record<string, number> = {};
@@ -256,21 +323,23 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
         .map(c => ({ id: c.id, name: c.name, icon: c.icon, color: c.color, spent: spendByCat[c.id] || 0, transactions: txByCat[c.id] || 0 }))
         .sort((a, b) => b.spent - a.spent);
 
-      periodCache.current.set(period.id, { expenses: exps, total, catSpending: catSpends });
-      setExpenses(exps);
-      setTotalSpent(total);
-      setCatSpending(catSpends);
-      setEditAmount(String(period.amount ?? budget.amount));
+      if (seq !== loadSeqRef.current) return;
+      const data: PeriodData = { expenses: exps, total, catSpending: catSpends };
+      periodCache.current.set(period.id, data);
+      show(data);
     } catch (err) {
       console.error(err);
-      setError('Error al cargar gastos');
-    } finally {
+      if (seq !== loadSeqRef.current) return;
       setLoading(false);
+      if (!painted) { shownPeriodRef.current = null; setError('Error al cargar gastos'); }
     }
   }
 
+  const historySeqRef = useRef(0);
+
   async function loadHistorySummaries(year: number) {
     if (periods.length === 0) return;
+    const seq = ++historySeqRef.current;
     setHistoryLoading(true);
     try {
       const yearPeriods = periods.filter(p => Number(p.period_start.slice(0, 4)) === year);
@@ -298,13 +367,14 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
         return;
       }
 
-      const { data: allExp } = await supabase
+      const { data: allExp } = must(await supabase
         .from('expenses')
         .select('amount, date, category_id')
         .eq('user_id', user.id)
         .in('category_id', allEverCatIds)
         .gte('date', oldest)
-        .lte('date', newest);
+        .lte('date', newest));
+      if (seq !== historySeqRef.current) return;
 
       // Ordenados por fecha una vez para poder acotar cada período con dos
       // búsquedas binarias. Antes cada período recorría *todos* los gastos del
@@ -342,8 +412,9 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
       setHistorySummaries(summaries);
     } catch (err) {
       console.error(err);
+      if (seq === historySeqRef.current) toast('No se pudo cargar el historial. Reintentá.');
     } finally {
-      setHistoryLoading(false);
+      if (seq === historySeqRef.current) setHistoryLoading(false);
     }
   }
 
@@ -382,45 +453,60 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
       const periodStart = currentPeriod.period_start;
 
       // 1. Save budget name
-      await supabase.from('budgets').update({ name: editName }).eq('id', budget.id);
+      must(await supabase.from('budgets').update({ name: editName }).eq('id', budget.id));
 
-      // 2. Update categories: close current active rows, insert new ones
+      // 2. Update categories: insert the new rows, then close the old ones.
       //    Only affects current+future by using valid_from = periodStart
       //    Past rows (valid_to < periodStart) are untouched
-      await supabase
+      //    In that order, because they're two requests: closing first and then
+      //    losing the connection left the budget with no categories at all.
+      const { data: oldRows } = must(await supabase
         .from('budget_category_periods')
-        .update({ valid_to: periodStart })
+        .select('id')
         .eq('budget_id', budget.id)
-        .is('valid_to', null);
+        .is('valid_to', null));
+      const oldIds = (oldRows || []).map((r: any) => r.id as string);
 
+      let newIds: string[] = [];
       if (editCatIds.size > 0) {
-        await supabase.from('budget_category_periods').insert(
+        const { data: inserted } = must(await supabase.from('budget_category_periods').insert(
           Array.from(editCatIds).map(cid => ({
             budget_id: budget.id,
             category_id: cid,
             valid_from: periodStart,
             valid_to: null,
           }))
-        );
+        ).select('id'));
+        newIds = (inserted || []).map((r: any) => r.id as string);
+      }
+      if (oldIds.length > 0) {
+        const { error: closeError } = await supabase
+          .from('budget_category_periods').update({ valid_to: periodStart }).in('id', oldIds);
+        if (closeError) {
+          // Best effort: both sets active only means duplicates, which every
+          // reader collapses into a Set.
+          if (newIds.length > 0) await supabase.from('budget_category_periods').delete().in('id', newIds);
+          throw closeError;
+        }
       }
 
       // 3. Update period amounts (current + future with same amount)
-      await supabase.from('budget_periods').update({ amount: newAmount }).eq('id', currentPeriod.id);
+      must(await supabase.from('budget_periods').update({ amount: newAmount }).eq('id', currentPeriod.id));
       const futurePeriods = periods.filter((p, i) =>
         i < currentPeriodIndex &&
         p.period_start > periodStart &&
         (p.amount == null || p.amount === oldAmount)
       );
       if (futurePeriods.length > 0) {
-        await supabase.from('budget_periods').update({ amount: newAmount }).in('id', futurePeriods.map(p => p.id));
+        must(await supabase.from('budget_periods').update({ amount: newAmount }).in('id', futurePeriods.map(p => p.id)));
       }
 
       // 4. Reload bcp rows and clear cache
-      const { data: newBcp } = await supabase
+      const { data: newBcp } = must(await supabase
         .from('budget_category_periods')
         .select('category_id, valid_from, valid_to')
         .eq('budget_id', budget.id)
-        .order('valid_from', { ascending: true });
+        .order('valid_from', { ascending: true }));
 
       setBcpRows((newBcp || []).map((r: any) => ({
         category_id: r.category_id, valid_from: r.valid_from, valid_to: r.valid_to,
@@ -431,10 +517,14 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
         return p;
       }));
       periodCache.current.clear(); // clear all — cats changed
+      // `onRefresh` remounts this view: don't let it paint the old amounts first.
+      clearViewCache(detailCacheKey(budget.id));
+      markViewCachesStale();
       setShowEditForm(false);
       onRefresh();
     } catch (err) {
       console.error(err);
+      toast('No se pudo guardar el presupuesto. Reintentá.');
     } finally {
       setSaving(false);
     }
@@ -445,6 +535,8 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
     try {
       const { error } = await supabase.from('budgets').delete().eq('id', budget.id);
       if (error) throw error;
+      clearViewCache(detailCacheKey(budget.id));
+      markViewCachesStale();
       onBack();
     } catch (err) {
       console.error(err);
@@ -453,7 +545,7 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
   }
 
   function openExpenseEdit(exp: ExpenseRow) {
-    setEditingExpense({ id: exp.id, amount: Number(exp.amount), description: exp.description, category_id: exp.category_id, date: exp.date });
+    setEditingExpense({ id: exp.id, amount: Number(exp.amount), description: exp.description, category_id: exp.category_id, date: exp.date, original_currency: exp.original_currency, original_amount: exp.original_amount });
     setShowExpenseModal(true);
   }
 
@@ -965,7 +1057,7 @@ export default function BudgetDetailView({ user, budget, initialPeriodId, onBack
         // which then got stored as the user's own currency.
         defaultCurrency={getDefaultCurrency() as CurrencyCode}
         onClose={() => { setShowExpenseModal(false); setEditingExpense(null); }}
-        onSaved={() => { periodCache.current.clear(); loadPeriodData(currentPeriodIndex); onRefresh(); }}
+        onSaved={() => { periodCache.current.clear(); loadPeriodData(currentPeriodIndex); }}
         editingExpense={editingExpense}
       />
     </div>

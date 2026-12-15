@@ -7,7 +7,7 @@ import { ExpenseListItem, Category } from '@/types';
 import { Plus, Search, X } from 'lucide-react';
 import CategoryIcon from '@/components/ui/CategoryIcon';
 import type { CurrencyCode } from '@/lib/currency';
-import { getCategories, getCategoriesSync } from '@/lib/categoryCache';
+import { getCategories, getCategoriesSync, onCategoriesChanged } from '@/lib/categoryCache';
 import SwipeableRow from '@/components/SwipeableRow';
 import { readDashboardCache, writeDashboardCache, buildCategoriesMapFromCache, onDashboardSnapshot } from '@/lib/dashboardCache';
 import { useSyncOnForeground } from '@/lib/useSyncOnForeground';
@@ -20,6 +20,7 @@ import DashboardSkeleton from '@/components/ui/DashboardSkeleton';
 import { toDateStr, addDaysStr } from '@/lib/dateUtils';
 import { useLocalToday } from '@/lib/useLocalToday';
 import { noteLocalWrite } from '@/lib/localWrites';
+import { notifyExpensesChanged, onExpensesChanged } from '@/lib/expenseEvents';
 
 import AddExpenseModal from '@/components/LazyAddExpenseModal';
 
@@ -32,7 +33,7 @@ const MONTHS_SHORT_ES = ['ene','feb','mar','abr','may','jun','jul','ago','sep','
 
 // Exactly the columns the list renders — `select('*')` also shipped notes,
 // user_id and three timestamps that nothing here reads.
-const EXPENSE_COLUMNS = 'id, amount, description, date, category_id, is_recurring';
+const EXPENSE_COLUMNS = 'id, amount, description, date, category_id, is_recurring, original_currency, original_amount';
 
 // Rows are rendered a screenful of days at a time. A year of history is a few
 // thousand rows, and each one is a swipeable row + icon + amount (~20 DOM nodes),
@@ -151,6 +152,8 @@ function reuseRows(prev: ExpenseListItem[], next: ExpenseListItem[]): ExpenseLis
       && old.date === e.date
       && old.category_id === e.category_id
       && old.is_recurring === e.is_recurring
+      && (old.original_currency ?? null) === (e.original_currency ?? null)
+      && Number(old.original_amount ?? 0) === Number(e.original_amount ?? 0)
       ? old : e;
     if (row !== prev[i]) unchanged = false;
     return row;
@@ -238,7 +241,12 @@ const ExpenseRow = memo(function ExpenseRow({
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-export default function DashboardView({ user, onNavigate, defaultCurrency }: { user: User; onNavigate: (tab: any, date?: Date, viewMode?: 'months' | 'years') => void; defaultCurrency: CurrencyCode }) {
+/**
+ * AppShell keeps this view mounted behind the other tabs — it's the one everybody
+ * returns to and the costliest to mount. `active` is false while it's hidden:
+ * syncs then only mark it dirty, and it reloads when it comes back.
+ */
+export default function DashboardView({ user, active, onNavigate, defaultCurrency }: { user: User; active: boolean; onNavigate: (tab: any, date?: Date, viewMode?: 'months' | 'years') => void; defaultCurrency: CurrencyCode }) {
   // Read cached snapshot once — on cold start this is what `page.tsx` boot RPC just wrote.
   const cached = useMemo(() => readDashboardCache(user.id), [user.id]);
   const hasCachedData = !!cached;
@@ -424,6 +432,7 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
           .map(r => ({
             id: r.id, amount: r.amount, description: r.description ?? '',
             date: r.date, category_id: r.category_id, is_recurring: false,
+            original_currency: r.original_currency, original_amount: r.original_amount,
           }));
         if (added.length === 0) return list;
         return [...added, ...list].sort((a, b) => b.date.localeCompare(a.date));
@@ -582,16 +591,30 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
     }
   }, [selectedBarIndex, viewMode, currentYear, currentMonth]);
 
+  // ── Hidden behind another tab ────────────────────────────────────────────
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const dirtyRef = useRef(false);
+
+  // Our own writes reload through `reloadAfterMutation`; this is for the ones
+  // made from other screens (an edit in Budgets, a new recurring expense…).
+  useEffect(() => onExpensesChanged(() => { if (!activeRef.current) dirtyRef.current = true; }), []);
+  useEffect(
+    () => onCategoriesChanged((uid, map) => { if (uid === user.id) adoptCategories(map); }),
+    [user.id, adoptCategories],
+  );
+
   // ── Cross-device sync ────────────────────────────────────────────────────
   // Refetch when the app returns to the foreground or a realtime change lands.
   // Only refresh the current period + non-search view so we never clobber a
   // historical month/year the user is inspecting.
   const syncNow = useCallback(() => {
     flushQueue();
+    if (!active) { dirtyRef.current = true; return; }
     if (searchQuery || !selectedPeriod.isCurrentPeriod) return;
     if (viewMode === 'months') loadDashboard();
     else loadExtended();
-  }, [searchQuery, selectedPeriod.isCurrentPeriod, viewMode, loadDashboard, loadExtended]);
+  }, [active, searchQuery, selectedPeriod.isCurrentPeriod, viewMode, loadDashboard, loadExtended]);
 
   useSyncOnForeground(user.id, syncNow);
 
@@ -618,6 +641,22 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
 
   const reloadAfterMutationRef = useRef(reloadAfterMutation);
   reloadAfterMutationRef.current = reloadAfterMutation;
+
+  // Back on screen: catch up with whatever changed meanwhile. Not on mount —
+  // that's the boot's job.
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    const returning = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!returning) return;
+    // A cache hit unless categories were edited; then it refetches and
+    // `onCategoriesChanged` above delivers the new ones.
+    getCategories(user.id);
+    if (dirtyRef.current) {
+      dirtyRef.current = false;
+      reloadAfterMutationRef.current();
+    }
+  }, [active, user.id]);
 
   // Whether to overlay queued (offline) expenses — only on the live current month.
   const showPending = selectedPeriod.isCurrentPeriod && viewMode === 'months';
@@ -755,9 +794,14 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
       description: expense.description,
       category_id: expense.category_id,
       date: expense.date,
+      original_currency: expense.original_currency,
+      original_amount: expense.original_amount,
     });
     setShowAddExpense(true);
   }, []);
+
+  const expensesRef = useRef(expenses);
+  expensesRef.current = expenses;
 
   const handleDelete = useCallback(async (id: string) => {
     if (!(await confirmDialog('¿Eliminar este gasto?'))) return;
@@ -767,14 +811,21 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
       return;
     }
     // Optimistic update — remove instantly, no round-trip wait
+    const row = expensesRef.current.find(e => e.id === id);
     setExpenses(prev => prev.filter(e => e.id !== id));
     noteLocalWrite(id);
     const { error } = await supabase.from('expenses').delete().eq('id', id);
     if (error) {
       toast('No se pudo eliminar el gasto. Reintentá.');
+      // Put it back by hand: without network the reload below can't.
+      if (row) {
+        setExpenses(prev => (prev.some(e => e.id === id)
+          ? prev
+          : [...prev, row].sort((a, b) => b.date.localeCompare(a.date))));
+      }
+    } else {
+      notifyExpensesChanged();
     }
-    // Refresh either way: on success to update chart totals, on failure to
-    // restore the row we optimistically removed.
     reloadAfterMutationRef.current();
   }, []);
 
@@ -835,11 +886,12 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
   if (loading) {
     // Show the page skeleton (not a bare spinner) so a cold start with no cache
     // still reveals the dashboard's structure while data loads.
-    return <DashboardSkeleton />;
+    return active ? <DashboardSkeleton /> : null;
   }
 
   return (
-    <div className="max-w-lg mx-auto page-transition">
+    <>
+    <div className="max-w-lg mx-auto" hidden={!active}>
       {/* Top bar */}
       {showSearch ? (
         <div className="flex items-center gap-2 px-3 pt-4 pb-1">
@@ -951,7 +1003,7 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
           </div>
         ) : (
           visibleGroups.map((group) => (
-            <div key={group.date}>
+            <div key={group.date} className="day-group" style={{ containIntrinsicSize: `auto ${24 + group.expenses.length * 53}px` }}>
               <div className="flex items-center justify-between px-3 py-1 bg-dark-800/60">
                 <span className="text-[10px] font-semibold text-dark-500 uppercase tracking-wider capitalize">{group.label}</span>
                 <Amount value={group.total} currency={defaultCurrency} size="sm" weight="semibold" color="text-dark-500" className="text-[10px]" />
@@ -984,7 +1036,10 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
         </button>
       )}
 
-      {/* Modal — lazy loaded */}
+    </div>
+
+      {/* Outside the hidden part: its warm instance is parked off-screen, already
+          painted, and `display: none` would throw that away on every tab change. */}
       <AddExpenseModal
         open={showAddExpense}
         user={user}
@@ -993,6 +1048,6 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
         onSaved={() => reloadAfterMutation()}
         editingExpense={editingExpense}
       />
-    </div>
+    </>
   );
 }

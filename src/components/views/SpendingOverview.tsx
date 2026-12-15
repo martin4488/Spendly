@@ -13,12 +13,15 @@ import {
 import { es } from 'date-fns/locale';
 import { ArrowLeft, ChevronDown, ChevronRight } from 'lucide-react';
 import CategoryIcon from '@/components/ui/CategoryIcon';
-import { getCategories } from '@/lib/categoryCache';
+import { getCategories, getCategoriesSync } from '@/lib/categoryCache';
+import type { Category } from '@/types';
 import type { CurrencyCode } from '@/lib/currency';
 import Amount from '@/components/ui/Amount';
 import { CatNode, buildTree } from '@/lib/categoryTree';
 import SwipeableRow from '@/components/SwipeableRow';
 import { toast } from '@/lib/toast';
+import { noteLocalWrite } from '@/lib/localWrites';
+import { notifyExpensesChanged, onExpensesChanged } from '@/lib/expenseEvents';
 import { confirmDialog } from '@/lib/confirm';
 import OfflineState from '@/components/ui/OfflineState';
 import { reportRpcFallback } from '@/lib/rpcFallback';
@@ -66,7 +69,7 @@ function buildSpend(node: CatNode, spendMap: Record<string, number>, txMap: Reco
 }
 
 interface DrillDown { id: string; name: string; icon: string; color: string; allIds: string[]; children: CatSpend[]; }
-interface ExpenseDetail { id: string; date: string; description: string; amount: number; category_id?: string | null; }
+interface ExpenseDetail { id: string; date: string; description: string; amount: number; category_id?: string | null; original_currency?: string | null; original_amount?: number | null; }
 
 // ── SVG Donut ──
 function DonutChart({
@@ -327,9 +330,10 @@ const sessionKey = (userId: string, key: string) => `${userId}|${key}`;
 
 /** Precalienta el mes corriente durante el idle del arranque (lo llama AppShell). */
 export async function prefetchOverview(userId: string): Promise<void> {
+  const startedAt = Date.now();
   try {
     const snap = await fetchOverviewSnapshot(userId, new Date(), 'months');
-    if (snap) writeViewCache<OverviewSnapshot>(OVERVIEW_CACHE, userId, snap);
+    if (snap) writeViewCache<OverviewSnapshot>(OVERVIEW_CACHE, userId, snap, startedAt);
   } catch { /* offline o error — se deja el snapshot que hubiera */ }
 }
 
@@ -386,6 +390,16 @@ export default function SpendingOverview({ user, onBack, initialDate, initialVie
   // lenta de un mes anterior llegaba después y dejaba sus números bajo el
   // encabezado del mes nuevo.
   const loadSeqRef = useRef(0);
+
+  // Un gasto editado o borrado desde el detalle de una categoría: al volver, los
+  // totales de acá tienen que reflejarlo. Las instantáneas de otros meses también
+  // quedan viejas (el gasto pudo cambiar de mes).
+  const loadDataRef = useRef<() => void>(() => {});
+  loadDataRef.current = loadData;
+  useEffect(() => onExpensesChanged(() => {
+    sessionSnaps.clear();
+    loadDataRef.current();
+  }), []);
 
   async function loadData() {
     const seq = ++loadSeqRef.current;
@@ -532,6 +546,11 @@ export default function SpendingOverview({ user, onBack, initialDate, initialVie
   );
 }
 
+// Gastos por categoría y año ya vistos en esta sesión: reabrir un detalle pinta
+// al toque y refresca por detrás. Sólo en memoria, son demasiadas combinaciones
+// para localStorage.
+const drillSnaps = new Map<string, ExpenseDetail[]>();
+
 // ── DrillDownView ──
 function DrillDownView({ user, drillDown, onBack, initialDate, initialMonth, now }: {
   user: User; drillDown: DrillDown; onBack: () => void;
@@ -543,7 +562,6 @@ function DrillDownView({ user, drillDown, onBack, initialDate, initialMonth, now
   const [allExpenses, setAllExpenses] = useState<ExpenseDetail[]>([]);
   const [barData, setBarData] = useState<BarEntry[]>([]);
   const [loading, setLoading] = useState(true);
-  const [allCats, setAllCats] = useState<RawCat[]>([]);
   // O(1) lookup map — replaces allCats.find() in render loop
   const [catsById, setCatsById] = useState<Map<string, RawCat>>(new Map());
   const swipeStartX = useRef<number | null>(null);
@@ -555,33 +573,57 @@ function DrillDownView({ user, drillDown, onBack, initialDate, initialMonth, now
 
   useEffect(() => { loadData(); }, [year]);
 
+  const drillKey = (yr: number) => `${user.id}|${drillDown.id}|${yr}`;
+  // Sólo el último año pedido puede pintar (ver `loadSeqRef` en el padre).
+  const loadSeqRef = useRef(0);
+
+  function show(list: ExpenseDetail[], cats: Map<string, Category>) {
+    setCatsById(cats);
+    setAllExpenses(list);
+    setBarData(buildBarData(list, year, cats));
+  }
+
   async function loadData() {
-    setLoading(true);
+    const seq = ++loadSeqRef.current;
+    const known = drillSnaps.get(drillKey(year));
+    const knownCats = getCategoriesSync(user.id);
+    const painted = !!(known && knownCats);
+    if (known && knownCats) show(known, knownCats);
+    setLoading(!painted);
     try {
       const yearDate = new Date(year, 0, 1);
       const start = format(startOfYear(yearDate), 'yyyy-MM-dd');
       const end = format(endOfYear(yearDate), 'yyyy-MM-dd');
-      const catsMap = await getCategories(user.id);
-      const cats = Array.from(catsMap.values());
-      setAllCats(cats);
-      // Build id-indexed map once per load — used by the row render & buildBarData
-      const map = new Map<string, RawCat>();
-      for (const c of cats) map.set(c.id, c as any);
-      setCatsById(map);
-
-      let list: ExpenseDetail[] = [];
-      if (drillDown.id === 'uncategorized') {
-        const ids = new Set(cats.map((c: any) => c.id));
-        const { data: exp } = await supabase.from('expenses').select('id, amount, description, date, category_id').eq('user_id', user.id).gte('date', start).lte('date', end).order('date', { ascending: false }).limit(10000);
-        list = (exp || []).filter((e: any) => !e.category_id || !ids.has(e.category_id)).map((e: any) => ({ id: e.id, date: e.date, description: e.description, amount: Number(e.amount), category_id: e.category_id }));
-      } else {
-        const { data: exp } = await supabase.from('expenses').select('id, amount, description, date, category_id').eq('user_id', user.id).in('category_id', drillDown.allIds).gte('date', start).lte('date', end).order('date', { ascending: false }).limit(10000);
-        list = (exp || []).map((e: any) => ({ id: e.id, date: e.date, description: e.description, amount: Number(e.amount), category_id: e.category_id }));
+      // Nada de esto depende de las categorías salvo el filtro de "sin
+      // categoría", así que las dos cosas van juntas.
+      let query = supabase.from('expenses')
+        .select('id, amount, description, date, category_id, original_currency, original_amount')
+        .eq('user_id', user.id).gte('date', start).lte('date', end);
+      if (drillDown.id !== 'uncategorized') query = query.in('category_id', drillDown.allIds);
+      const [catsMap, { data: exp, error }] = await Promise.all([
+        getCategories(user.id),
+        query.order('date', { ascending: false }).limit(10000),
+      ]);
+      if (error) throw error;
+      const rows = (exp || []) as any[];
+      const list: ExpenseDetail[] = (drillDown.id === 'uncategorized'
+        ? rows.filter(e => !e.category_id || !catsMap.has(e.category_id))
+        : rows
+      ).map(e => ({
+        id: e.id, date: e.date, description: e.description, amount: Number(e.amount), category_id: e.category_id,
+        original_currency: e.original_currency, original_amount: e.original_amount,
+      }));
+      drillSnaps.set(drillKey(year), list);
+      if (seq === loadSeqRef.current) show(list, catsMap);
+    } catch (err) {
+      console.error(err);
+      // Con otro año en pantalla, callarse dejaría sus gastos bajo este título.
+      if (seq === loadSeqRef.current && !painted) {
+        show([], getCategoriesSync(user.id) ?? new Map());
+        toast('No se pudieron cargar los gastos. Revisá tu conexión.');
       }
-      setAllExpenses(list);
-      setBarData(buildBarData(list, year, map));
-    } catch (err) { console.error(err); }
-    finally { setLoading(false); }
+    }
+    finally { if (seq === loadSeqRef.current) setLoading(false); }
   }
 
   // Single pass over expenses + Map color lookups (was: per-month .filter loop)
@@ -658,15 +700,18 @@ function DrillDownView({ user, drillDown, onBack, initialDate, initialMonth, now
   }
 
   function openEdit(exp: ExpenseDetail) {
-    setEditingExpense({ id: exp.id, amount: Number(exp.amount), description: exp.description, category_id: exp.category_id, date: exp.date });
+    setEditingExpense({ id: exp.id, amount: Number(exp.amount), description: exp.description, category_id: exp.category_id, date: exp.date, original_currency: exp.original_currency, original_amount: exp.original_amount });
     setShowExpenseModal(true);
   }
 
   async function deleteExpense(id: string) {
     if (!(await confirmDialog('¿Eliminar este gasto?'))) return;
+    noteLocalWrite(id);
     const { error } = await supabase.from('expenses').delete().eq('id', id);
     if (error) { toast('No se pudo eliminar el gasto. Reintentá.'); return; }
+    notifyExpensesChanged();
     const updated = allExpenses.filter(e => e.id !== id);
+    drillSnaps.set(drillKey(year), updated);
     setAllExpenses(updated);
     setBarData(buildBarData(updated, year, catsById));
   }

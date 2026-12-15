@@ -12,9 +12,12 @@ import {
 } from 'lucide-react';
 import { clearDashboardCache } from '@/lib/dashboardCache';
 import { clearViewCaches } from '@/lib/viewCache';
-import { clearCategories } from '@/lib/categoryCache';
+import { clearCategories, invalidateCategories } from '@/lib/categoryCache';
 import { clearCachedCurrency } from '@/lib/currencyState';
 import { confirmDialog } from '@/lib/confirm';
+import { toast } from '@/lib/toast';
+import { must } from '@/lib/must';
+import { notifyExpensesChanged } from '@/lib/expenseEvents';
 
 interface Props {
   user: User;
@@ -96,13 +99,14 @@ export default function SettingsView({ user, defaultCurrency, onCurrencyChange, 
     setSavingCurrency(true);
     setShowCurrencySheet(false);
     try {
-      await supabase
+      must(await supabase
         .from('user_settings')
         .update({ default_currency: currency })
-        .eq('user_id', user.id);
+        .eq('user_id', user.id));
       onCurrencyChange(currency);
     } catch (err) {
       console.error(err);
+      toast('No se pudo cambiar la moneda. Reintentá.');
     } finally {
       setSavingCurrency(false);
     }
@@ -316,6 +320,8 @@ export default function SettingsView({ user, defaultCurrency, onCurrencyChange, 
       result.errors.push(err.message || 'Error desconocido');
     }
 
+    // The import may have created hidden "Importado" subcategories.
+    if (result.imported > 0) { invalidateCategories(); notifyExpensesChanged(); }
     setImporting(false);
     setPreviewRows(null);
     setPreviewFile(null);

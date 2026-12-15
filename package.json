@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "postbuild": "node scripts/asset-manifest.mjs",
     "start": "next start",
     "lint": "next lint",
     "test": "node --env-file-if-exists=.env.local --no-warnings=MODULE_TYPELESS_PACKAGE_JSON --test \"tests/**/*.test.mjs\"",

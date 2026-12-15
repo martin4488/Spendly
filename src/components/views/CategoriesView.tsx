@@ -14,6 +14,8 @@ import { CatNode, buildTree } from '@/lib/categoryTree';
 import { invalidateCategories, getCategoriesSync } from '@/lib/categoryCache';
 import { deriveChildColor } from '@/lib/colorUtils';
 import { toast } from '@/lib/toast';
+import { must } from '@/lib/must';
+import { markViewCachesStale } from '@/lib/viewCache';
 import { confirmDialog } from '@/lib/confirm';
 import OfflineState from '@/components/ui/OfflineState';
 
@@ -103,7 +105,11 @@ export default function CategoriesView({ user, onBack }: { user: User; onBack?: 
       if (updates.length === 0) return;
       Promise.resolve(supabase.from('categories').upsert(updates, { onConflict: 'id' }))
         .then(({ error }) => {
-          if (error) { console.error('No se pudo guardar el orden de categorías', error); return; }
+          if (error) {
+            console.error('No se pudo guardar el orden de categorías', error);
+            toast('No se pudo guardar el orden de las categorías.');
+            return;
+          }
           invalidateCategories();
         });
     }, 600);
@@ -180,18 +186,25 @@ export default function CategoriesView({ user, onBack }: { user: User; onBack?: 
         const colorChanged = prevCat && prevCat.color !== color;
         const iconChanged = prevCat && prevCat.icon !== icon;
 
-        await supabase.from('categories').update(data).eq('id', editingId);
+        must(await supabase.from('categories').update(data).eq('id', editingId));
 
         if (colorChanged) await cascadeColors(editingId, color, flatCats);
         if (iconChanged) await cascadeIcons(editingId, icon, flatCats);
       } else {
-        await supabase.from('categories').insert({ ...data, position: 999 });
+        must(await supabase.from('categories').insert({ ...data, position: 999 }));
       }
-      invalidateCategories();
       setShowForm(false);
       loadData();
-    } catch (err) { console.error(err); }
-    finally { setSaving(false); }
+    } catch (err) {
+      console.error(err);
+      toast('No se pudo guardar la categoría. Reintentá.');
+    }
+    finally {
+      // Also on failure: the category may have saved and its children not.
+      invalidateCategories();
+      markViewCachesStale();
+      setSaving(false);
+    }
   }
 
   // ── Cascade with batched updates ──
@@ -218,11 +231,12 @@ export default function CategoriesView({ user, onBack }: { user: User; onBack?: 
       if (!arr) { arr = []; byColor.set(u.color, arr); }
       arr.push(u.id);
     }
-    await Promise.all(
+    const results = await Promise.all(
       Array.from(byColor.entries()).map(([col, ids]) =>
         supabase.from('categories').update({ color: col }).in('id', ids)
       )
     );
+    results.forEach(must);
   }
 
   async function cascadeIcons(parentIdLocal: string, icon: string, allCats: Category[]) {
@@ -234,7 +248,7 @@ export default function CategoriesView({ user, onBack }: { user: User; onBack?: 
     walk(parentIdLocal);
     if (ids.length === 0) return;
     // Single UPDATE for all descendants → 1 round trip instead of N
-    await supabase.from('categories').update({ icon }).in('id', ids);
+    must(await supabase.from('categories').update({ icon }).in('id', ids));
   }
 
   async function handleDelete(id: string) {
@@ -242,6 +256,7 @@ export default function CategoriesView({ user, onBack }: { user: User; onBack?: 
     const { error } = await supabase.from('categories').update({ deleted: true }).eq('id', id);
     if (error) { toast('No se pudo eliminar la categoría. Reintentá.'); return; }
     invalidateCategories();
+    markViewCachesStale();
     loadData();
   }
 

@@ -10,7 +10,10 @@ import CategoryIcon from '@/components/ui/CategoryIcon';
 import { format, parseISO, endOfMonth, differenceInDays, isWithinInterval } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { addMonthsStr, monthEndStr, parseLocalDate, toMonthStr, yesterdayStr } from '@/lib/dateUtils';
-import { getCategories } from '@/lib/categoryCache';
+import { getCategories, getCategoriesSync } from '@/lib/categoryCache';
+import { must } from '@/lib/must';
+import { toast } from '@/lib/toast';
+import { readViewCache, writeViewCache, markViewCachesStale } from '@/lib/viewCache';
 import { CatNode, buildTree } from '@/lib/categoryTree';
 import Amount from '@/components/ui/Amount';
 
@@ -33,6 +36,8 @@ interface ExpenseRow {
   description: string;
   amount: number;
   category_id: string | null;
+  original_currency?: string | null;
+  original_amount?: number | null;
 }
 
 interface CatSpend {
@@ -69,9 +74,28 @@ function buildSpendTree(
   };
 }
 
+interface MonthExpenses {
+  expenses: ExpenseRow[];
+  total: number;
+  catSpending: CatSpend[];
+}
+
+/** The current month as last seen: painted first, refreshed behind. */
+interface GlobalSnapshot {
+  month: string;
+  periods: GlobalPeriod[];
+  data: MonthExpenses;
+}
+const GLOBAL_CACHE = 'global-budget-detail';
+
 export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }: Props) {
-  const [periods, setPeriods] = useState<GlobalPeriod[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
+  const [snap] = useState(() => {
+    const s = readViewCache<GlobalSnapshot>(GLOBAL_CACHE, user.id);
+    return s && s.month === format(new Date(), 'yyyy-MM') ? s : null;
+  });
+  const [periods, setPeriods] = useState<GlobalPeriod[]>(snap?.periods ?? []);
+  const catsMapRef = useRef(getCategoriesSync(user.id));
+  const [categories, setCategories] = useState<Category[]>(() => Array.from(catsMapRef.current?.values() ?? []));
   // O(1) lookup — replaces categories.find() in render hot path
   const catsById = useMemo(() => {
     const m = new Map<string, Category>();
@@ -79,15 +103,19 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
     return m;
   }, [categories]);
   const [currentMonth, setCurrentMonth] = useState(format(new Date(), 'yyyy-MM'));
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!snap);
   const [error, setError] = useState<string | null>(null);
 
   const earlyMonth = useRef<{ month: string; rows: Promise<ExpenseRow[]> } | null>(null);
-  const monthCache = useRef<Map<string, { expenses: ExpenseRow[]; total: number; catSpending: CatSpend[] }>>(new Map());
+  const monthCache = useRef<Map<string, MonthExpenses>>(new Map());
+  // Which month is on screen, and the latest one asked for: with quick swipes a
+  // slow answer used to land under another month's title.
+  const shownMonthRef = useRef<string | null>(snap?.month ?? null);
+  const loadSeqRef = useRef(0);
 
-  const [expenses, setExpenses] = useState<ExpenseRow[]>([]);
-  const [catSpending, setCatSpending] = useState<CatSpend[]>([]);
-  const [totalSpent, setTotalSpent] = useState(0);
+  const [expenses, setExpenses] = useState<ExpenseRow[]>(snap?.data.expenses ?? []);
+  const [catSpending, setCatSpending] = useState<CatSpend[]>(snap?.data.catSpending ?? []);
+  const [totalSpent, setTotalSpent] = useState(snap?.data.total ?? 0);
 
   const [expandedCats, setExpandedCats] = useState<Set<string>>(new Set());
 
@@ -117,13 +145,22 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
     if (categories.length > 0) loadMonthData(currentMonth);
   }, [currentMonth, categories]);
 
+  // Written once everything on screen is fresh — the budget amounts and the
+  // month's expenses arrive separately, and half of each would be a wrong total.
+  const periodsFreshRef = useRef(false);
+  useEffect(() => {
+    const data = monthCache.current.get(nowMonth);
+    if (!periodsFreshRef.current || !data) return;
+    writeViewCache<GlobalSnapshot>(GLOBAL_CACHE, user.id, { month: nowMonth, periods, data });
+  }, [periods, expenses, nowMonth, user.id]);
+
   async function init() {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setLoading(false);
-      setError('Sin conexión. Reconectá para ver esto.');
+      if (!snap) setError('Sin conexión. Reconectá para ver esto.');
       return;
     }
-    setLoading(true);
+    if (!snap) setLoading(true);
     setError(null);
     monthCache.current.clear();
     // The month's expenses don't depend on the categories (only the grouping
@@ -139,11 +176,17 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
       // `{ error }` is not a throw: without this the view showed no budget at all.
       if (periodsError) throw periodsError;
       setPeriods((periodsData || []).map((p: any) => ({ month: p.month, amount: Number(p.amount) })));
-      setCategories(Array.from(catsMap.values()));
+      periodsFreshRef.current = true;
+      if (catsMapRef.current !== catsMap) {
+        catsMapRef.current = catsMap;
+        monthCache.current.clear();
+        setCategories(Array.from(catsMap.values()));
+      }
+      // Without categories the effect above never loads a month.
+      if (catsMap.size === 0) setLoading(false);
     } catch (err) {
       console.error(err);
-      setError('No se pudieron cargar los datos');
-    } finally {
+      if (!snap) setError('No se pudieron cargar los datos');
       setLoading(false);
     }
   }
@@ -151,7 +194,7 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
   async function fetchMonthExpenses(month: string): Promise<ExpenseRow[]> {
     const { data, error } = await supabase
       .from('expenses')
-      .select('id, amount, description, date, category_id')
+      .select('id, amount, description, date, category_id, original_currency, original_amount')
       .eq('user_id', user.id)
       .gte('date', `${month}-01`)
       .lte('date', monthEndStr(month))
@@ -161,19 +204,26 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
     return (data || []).map((e: any) => ({
       id: e.id, date: e.date, description: e.description,
       amount: Number(e.amount), category_id: e.category_id,
+      original_currency: e.original_currency, original_amount: e.original_amount,
     }));
   }
 
   async function loadMonthData(month: string) {
+    const seq = ++loadSeqRef.current;
+    const show = (d: MonthExpenses) => {
+      shownMonthRef.current = month;
+      setExpenses(d.expenses);
+      setTotalSpent(d.total);
+      setCatSpending(d.catSpending);
+      setError(null);
+      setLoading(false);
+    };
     const cached = monthCache.current.get(month);
-    if (cached) {
-      setExpenses(cached.expenses);
-      setTotalSpent(cached.total);
-      setCatSpending(cached.catSpending);
-      return;
-    }
+    if (cached) { show(cached); return; }
 
-    setLoading(true);
+    // Already showing this month: swap the numbers when they arrive, no spinner.
+    const painted = shownMonthRef.current === month;
+    setLoading(!painted);
     try {
       const early = earlyMonth.current;
       earlyMonth.current = null;
@@ -195,15 +245,15 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
         .filter(c => c.spent > 0)
         .sort((a, b) => b.spent - a.spent);
 
-      monthCache.current.set(month, { expenses: exps, total, catSpending: catSpends });
-      setExpenses(exps);
-      setTotalSpent(total);
-      setCatSpending(catSpends);
+      if (seq !== loadSeqRef.current) return;
+      const data: MonthExpenses = { expenses: exps, total, catSpending: catSpends };
+      monthCache.current.set(month, data);
+      show(data);
     } catch (err) {
       console.error(err);
-      setError('Error al cargar gastos');
-    } finally {
+      if (seq !== loadSeqRef.current) return;
       setLoading(false);
+      if (!painted) { shownMonthRef.current = null; setError('Error al cargar gastos'); }
     }
   }
 
@@ -226,18 +276,22 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
 
   const monthAmount = getMonthAmount(currentMonth);
 
+  const historySeqRef = useRef(0);
+
   async function loadHistorySummaries(year: number) {
+    const seq = ++historySeqRef.current;
     setHistoryLoading(true);
     try {
       const yearStart = `${year}-01-01`;
       const yearEnd = `${year}-12-31`;
 
-      const { data: expData } = await supabase
+      const { data: expData } = must(await supabase
         .from('expenses')
         .select('amount, date')
         .eq('user_id', user.id)
         .gte('date', yearStart)
-        .lte('date', yearEnd);
+        .lte('date', yearEnd));
+      if (seq !== historySeqRef.current) return;
 
       const expList = (expData || []).map((e: any) => ({ amount: Number(e.amount), date: e.date as string }));
 
@@ -266,8 +320,9 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
       setHistorySummaries(summaries);
     } catch (err) {
       console.error(err);
+      if (seq === historySeqRef.current) toast('No se pudo cargar el historial. Reintentá.');
     } finally {
-      setHistoryLoading(false);
+      if (seq === historySeqRef.current) setHistoryLoading(false);
     }
   }
 
@@ -318,18 +373,19 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
     setSaving(true);
     try {
       const newAmount = parseFloat(editAmount);
-      await supabase.from('global_budget_periods').upsert(
+      must(await supabase.from('global_budget_periods').upsert(
         { user_id: user.id, month: currentMonth, amount: newAmount },
         { onConflict: 'user_id,month' }
-      );
+      ));
+      markViewCachesStale();
       setPeriods(prev => {
         const filtered = prev.filter(p => p.month !== currentMonth);
         return [...filtered, { month: currentMonth, amount: newAmount }];
       });
-      monthCache.current.delete(currentMonth);
       setShowEditForm(false);
     } catch (err) {
       console.error(err);
+      toast('No se pudo guardar el presupuesto. Reintentá.');
     } finally {
       setSaving(false);
     }
@@ -339,6 +395,7 @@ export default function GlobalBudgetDetailView({ user, onBack, defaultCurrency }
     setEditingExpense({
       id: exp.id, amount: Number(exp.amount), description: exp.description,
       category_id: exp.category_id, date: exp.date,
+      original_currency: exp.original_currency, original_amount: exp.original_amount,
     });
     setShowExpenseModal(true);
   }

@@ -24,6 +24,7 @@
 import { useEffect, useRef } from 'react';
 import { SUPABASE_ANON_KEY, SUPABASE_REALTIME_URL, getAccessToken, auth } from '@/lib/supabase';
 import { isLocalWrite } from '@/lib/localWrites';
+import { markViewCachesStale } from '@/lib/viewCache';
 
 const THROTTLE_MS = 1500;
 
@@ -56,6 +57,54 @@ function getRealtimeClient(): Promise<RealtimeClientInstance> {
   return clientPromise;
 }
 
+// One channel for the whole app, shared by every mounted view. The Dashboard
+// stays mounted behind the other tabs, so two views listen at once — and
+// realtime-js hands back the same channel for the same topic, where a second
+// `.on()` after subscribing throws and one view's cleanup would cut off the other.
+const changeListeners = new Set<() => void>();
+let channelUser: string | null = null;
+let channelHandle: Promise<(() => void) | null> | null = null;
+// Identifies the latest open: one superseded while the chunk loaded must not subscribe.
+let channelSeq = 0;
+
+function openChannel(userId: string): void {
+  if (channelUser === userId) return;
+  closeChannel();
+  channelUser = userId;
+  const seq = ++channelSeq;
+  channelHandle = getRealtimeClient()
+    .then(client => {
+      if (seq !== channelSeq) return null;
+      const channel = client
+        .channel(`expenses-sync-${userId}`)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'expenses', filter: `user_id=eq.${userId}` },
+          (payload: { new?: { id?: unknown }; old?: { id?: unknown } }) => {
+            // Our own write: whoever made it already reloaded (see localWrites).
+            if (isLocalWrite(payload.new?.id ?? payload.old?.id)) return;
+            markViewCachesStale();
+            changeListeners.forEach(fn => fn());
+          },
+        )
+        .subscribe();
+      return () => { client.removeChannel(channel); };
+    })
+    .catch(() => {
+      // Chunk failed to load (offline): let the next view that mounts retry.
+      clientPromise = null;
+      if (seq === channelSeq) channelUser = null;
+      return null;
+    });
+}
+
+function closeChannel(): void {
+  channelHandle?.then(remove => remove?.());
+  channelHandle = null;
+  channelUser = null;
+  channelSeq++;
+}
+
 export function useSyncOnForeground(userId: string, onSync: () => void) {
   // Keep the latest callback without re-subscribing on every render.
   const onSyncRef = useRef(onSync);
@@ -65,8 +114,6 @@ export function useSyncOnForeground(userId: string, onSync: () => void) {
 
   useEffect(() => {
     if (!userId) return;
-
-    let disposed = false;
 
     const sync = () => {
       const now = Date.now();
@@ -82,33 +129,15 @@ export function useSyncOnForeground(userId: string, onSync: () => void) {
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', sync);
 
+    changeListeners.add(sync);
     // Deferred: the subscription is a nice-to-have, the listeners above are not.
-    const subscribed = getRealtimeClient()
-      .then(client => {
-        if (disposed) return null;
-        const channel = client
-          .channel(`expenses-sync-${userId}`)
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'expenses', filter: `user_id=eq.${userId}` },
-            (payload: { new?: { id?: unknown }; old?: { id?: unknown } }) => {
-              // Our own write: whoever made it already reloaded (see localWrites).
-              if (isLocalWrite(payload.new?.id ?? payload.old?.id)) return;
-              sync();
-            },
-          )
-          .subscribe();
-        return { client, channel };
-      })
-      .catch(() => null);
+    openChannel(userId);
 
     return () => {
-      disposed = true;
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', sync);
-      subscribed.then(active => {
-        if (active) active.client.removeChannel(active.channel);
-      });
+      changeListeners.delete(sync);
+      if (changeListeners.size === 0) closeChannel();
     };
   }, [userId]);
 }

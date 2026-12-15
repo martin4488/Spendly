@@ -10,6 +10,8 @@ next-env.d.ts
 
 # production
 /build
+# written by scripts/asset-manifest.mjs after each build
+/public/asset-manifest.json
 
 # typescript
 *.tsbuildinfo

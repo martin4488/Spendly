@@ -16,6 +16,8 @@
  */
 
 const PREFIX = 'spendly_view_cache_';
+// When the expenses last changed. Outside PREFIX: it isn't a snapshot.
+const STALE_KEY = 'spendly_view_stale_at';
 
 interface Envelope<T> {
   userId: string;
@@ -59,17 +61,43 @@ export function readViewCacheAge(key: string, userId: string): number | null {
 /** True when a snapshot exists and is younger than `maxAgeMs`. */
 export function isViewCacheFresh(key: string, userId: string, maxAgeMs = 60_000): boolean {
   const age = readViewCacheAge(key, userId);
-  return age !== null && age < maxAgeMs;
+  if (age === null || age >= maxAgeMs) return false;
+  try {
+    const staleAt = Number(localStorage.getItem(STALE_KEY)) || 0;
+    return Date.now() - age > staleAt;
+  } catch {
+    return false;
+  }
 }
 
-/** Write a view snapshot. Silently ignores quota/serialization errors. */
-export function writeViewCache<T>(key: string, userId: string, data: T): void {
+/**
+ * Something the snapshots are computed from changed: none of them counts as
+ * fresh any more. They stay readable — still the best thing to paint first.
+ */
+export function markViewCachesStale(): void {
   try {
-    const env: Envelope<T> = { userId, data, timestamp: Date.now() };
+    localStorage.setItem(STALE_KEY, String(Date.now()));
+  } catch {}
+}
+
+/**
+ * Write a view snapshot. Silently ignores quota/serialization errors.
+ *
+ * Pass as `startedAt` the moment the fetch *began*: an expense saved while it
+ * was in flight may not be in the data, and the snapshot must count as older.
+ */
+export function writeViewCache<T>(key: string, userId: string, data: T, startedAt = Date.now()): void {
+  try {
+    const env: Envelope<T> = { userId, data, timestamp: startedAt };
     localStorage.setItem(PREFIX + key, JSON.stringify(env));
   } catch {
     // localStorage full or unavailable — a missing cache just means a spinner.
   }
+}
+
+/** Drop one snapshot that is known to be wrong. */
+export function clearViewCache(key: string): void {
+  try { localStorage.removeItem(PREFIX + key); } catch {}
 }
 
 /** Clear every view cache (e.g. on sign out, so the next user sees nothing stale). */

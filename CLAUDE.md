@@ -14,7 +14,7 @@ npm test           # node:test — see below
 
 ## Tests
 
-`npm test` runs six suites out of `tests/`:
+`npm test` runs seven suites out of `tests/`:
 
 - **`supabase-contract.test.mjs`** — always runs, no network or credentials
   needed. The app does *not* use `createClient()` from `@supabase/supabase-js`
@@ -48,6 +48,9 @@ npm test           # node:test — see below
 - **`csv.test.mjs`** — always runs, no network. The export and the import are
   two halves of one format, so this drives a round trip through both. See
   [src/lib/csv.ts](src/lib/csv.ts).
+- **`offline-queue.test.mjs`** — always runs, supabase stubbed. Pins when the
+  queue may drop an expense: only when Postgres itself refused the row. See
+  "Failed requests resolve" below.
 
 ## Environment
 
@@ -65,7 +68,7 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=...
 
 **Stack:** Next.js 14 (App Router), Supabase (Postgres + Auth), Tailwind CSS, TypeScript. Deployed to Vercel, installable as a PWA.
 
-**Single-page shell pattern:** The entire authenticated UI lives in `AppShell` ([src/components/AppShell.tsx](src/components/AppShell.tsx)), which owns a `Tab` state and conditionally renders the active view. Navigation is done by calling `setActiveTab()` — there is no client-side router. All views are lazy-loaded via `React.lazy`.
+**Single-page shell pattern:** The entire authenticated UI lives in `AppShell` ([src/components/AppShell.tsx](src/components/AppShell.tsx)), which owns a `Tab` state and conditionally renders the active view. Navigation is done by calling `setActiveTab()` — there is no client-side router. All views are lazy-loaded via `React.lazy`, except the Dashboard, which stays mounted and is hidden behind the other tabs (`active` prop): while hidden, changes only mark it dirty and it reloads on return.
 
 **The add-expense modal is pre-mounted** ([LazyAddExpenseModal](src/components/LazyAddExpenseModal.tsx)): views render `<AddExpenseModal open={…}>` unconditionally, never `{show && <AddExpenseModal/>}`. Once the app is idle a hidden instance is mounted off-screen on its own compositor layer, so opening it for a new expense is a transform, not a mount (~45 ms → ~7 ms at 4× CPU with 80 categories). It's replaced on idle after each close; edits and opens before it's ready mount a fresh one as before. Don't hide it with `visibility`/`pointer-events` — they're inherited and restyle every tile on open.
 
@@ -79,6 +82,10 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=...
 - `categoryCache` ([src/lib/categoryCache.ts](src/lib/categoryCache.ts)) — in-memory singleton `Map<id, Category>`. Call `invalidateCategories()` after any category mutation.
 - `dashboardCache` ([src/lib/dashboardCache.ts](src/lib/dashboardCache.ts)) — localStorage snapshot of expenses + chart totals. No TTL; always overwritten on boot. Displayed immediately on cold start while fresh data loads in the background.
 - Currency rates ([src/lib/currency.ts](src/lib/currency.ts)) — localStorage, 1-hour TTL, fetched from `open.er-api.com` with USD as base.
+
+**After writing expenses** call `notifyExpensesChanged()` ([src/lib/expenseEvents.ts](src/lib/expenseEvents.ts)) once the server has accepted the write. It expires every `viewCache` snapshot and tells the hidden Dashboard to reload; without it the other tabs keep the old numbers. Pass `writeViewCache` the time the fetch *started*, so one that raced a write doesn't count as fresh.
+
+**Failed requests resolve, they don't reject:** postgrest-js returns `{ error, status: 0 }` when the network drops. Wrap writes in `must()` ([src/lib/must.ts](src/lib/must.ts)) or check `error`; a bare `await` in a try/catch reports success. The offline queue once read that as a server rejection and deleted the expense.
 
 **Global currency state:** A module-level variable in [src/lib/currencyState.ts](src/lib/currencyState.ts) holds the active currency, mirrored to localStorage so cold starts restore it synchronously. Set it via `setDefaultCurrency(code)` at boot; read via `getDefaultCurrency()` or pass to `formatCurrency()`. It lives in its own dependency-free module on purpose — it used to sit in `utils.ts`, which drags in date-fns and the icon registry.
 
@@ -99,7 +106,7 @@ Three things to know before touching the database:
 
 **Auth:** Email/password only. `detectSessionInUrl: false` on the Supabase client to skip URL-token parsing on every load. Auth state drives the `unauthenticated` flag in `page.tsx`; `AuthPage` is lazy-loaded since it's rarely needed. Note that restoring a persisted session emits **two** events (`SIGNED_IN` then `INITIAL_SESSION`), so `page.tsx` dedupes the boot RPC via `runUnifiedBootOnce`.
 
-**Service worker** ([public/sw.js](public/sw.js)): hashed assets are cache-first; HTML navigations are stale-while-revalidate so launches don't block on the network. When revalidation finds a new shell it posts `shell-updated` and [ServiceWorkerRegistrar](src/components/ServiceWorkerRegistrar.tsx) reloads once the page goes to the background. Bump `CACHE_VERSION` to force a purge.
+**Service worker** ([public/sw.js](public/sw.js)): hashed assets are cache-first; HTML navigations are stale-while-revalidate so launches don't block on the network. When revalidation finds a new shell it posts `shell-updated` and [ServiceWorkerRegistrar](src/components/ServiceWorkerRegistrar.tsx) reloads once the page goes to the background. Before adopting a new shell it downloads the whole build, listed in `public/asset-manifest.json` (written by the `postbuild` script), and deletes assets neither it nor the previous build uses. Clone a cached response *before* returning it to the page: cloning it afterwards throws, which once kept installed apps on their first version forever. Bump `CACHE_VERSION` to force a purge.
 
 **Dates are local, never UTC** ([src/lib/dateUtils.ts](src/lib/dateUtils.ts)): every
 `yyyy-MM-dd` / `yyyy-MM` in this app is a *calendar* date, so two patterns are

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, lazy, Suspense, useCallback, useEffect } from 'react';
+import { useState, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import type { User } from '@supabase/auth-js';
 import { LayoutDashboard, Wallet, RefreshCcw, Settings, BarChart2 } from 'lucide-react';
 import { setDefaultCurrency } from '@/lib/currencyState';
@@ -11,7 +11,6 @@ import ChunkErrorBoundary from '@/components/ChunkErrorBoundary';
 // main bundle (not lazy) — lazy-loading it would add a chunk round-trip on the
 // critical path before the first paint.
 import DashboardView from '@/components/views/DashboardView';
-import DashboardSkeleton from '@/components/ui/DashboardSkeleton';
 import { preloadAddExpenseModal } from '@/components/LazyAddExpenseModal';
 import { bootSettled } from '@/lib/bootSignal';
 import { isViewCacheFresh } from '@/lib/viewCache';
@@ -32,6 +31,9 @@ const imports = {
   overview: () => import('@/components/views/SpendingOverview'),
   addExpense: preloadAddExpenseModal,
 };
+
+// Stays mounted behind the other tabs, so AppShell re-renders must not reach it.
+const Dashboard = memo(DashboardView);
 
 const CategoriesView = lazy(imports.categories);
 const BudgetsView = lazy(imports.budgets);
@@ -66,7 +68,22 @@ interface AppShellProps {
 }
 
 export default function AppShell({ user, initialCurrency }: AppShellProps) {
-  const [activeTab, setActiveTab] = useState<Tab>('dashboard');
+  const [activeTab, showTab] = useState<Tab>('dashboard');
+  // The Dashboard is hidden, not unmounted, and the page scroll is shared by all
+  // tabs: note its position on the way out (before the DOM changes and the
+  // browser clamps it) and restore it on the way back. Other tabs start at the top.
+  const activeTabRef = useRef<Tab>('dashboard');
+  const dashboardScroll = useRef(0);
+  const setActiveTab = useCallback((tab: Tab) => {
+    if (activeTabRef.current === 'dashboard' && tab !== 'dashboard') dashboardScroll.current = window.scrollY;
+    activeTabRef.current = tab;
+    showTab(tab);
+  }, []);
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!mountedRef.current) { mountedRef.current = true; return; }
+    window.scrollTo(0, activeTab === 'dashboard' ? dashboardScroll.current : 0);
+  }, [activeTab]);
   const [overviewDate, setOverviewDate] = useState<Date | undefined>(undefined);
   const [overviewViewMode, setOverviewViewMode] = useState<'months' | 'years' | undefined>(undefined);
   const [selectedBudget, setSelectedBudget] = useState<Budget | null>(null);
@@ -139,13 +156,13 @@ export default function AppShell({ user, initialCurrency }: AppShellProps) {
     setSelectedBudget(budget);
     setSelectedPeriodId(periodId);
     setActiveTab('budget-detail');
-  }, []);
+  }, [setActiveTab]);
 
   const backFromBudgetDetail = useCallback(() => {
     setSelectedBudget(null);
     setSelectedPeriodId('');
     setActiveTab('budgets');
-  }, []);
+  }, [setActiveTab]);
 
   // Called by DashboardView with optional date+viewMode when navigating to overview
   const handleNavigate = useCallback((tab: Tab, date?: Date, viewMode?: 'months' | 'years') => {
@@ -154,18 +171,20 @@ export default function AppShell({ user, initialCurrency }: AppShellProps) {
       setOverviewViewMode(viewMode);
     }
     setActiveTab(tab);
-  }, []);
+  }, [setActiveTab]);
 
   const hideNav = activeTab === 'overview' || activeTab === 'budget-detail' || activeTab === 'global-budget-detail' || activeTab === 'categories';
 
   return (
     <div className="min-h-screen pb-20">
-      <main className="page-transition">
+      <main>
+        {/* Coming back to it is the most common tab change, and mounting its list
+            was the slowest one (~200 ms at 4× CPU with 250 expenses). */}
+        <ChunkErrorBoundary>
+          <Dashboard user={user} active={activeTab === 'dashboard'} onNavigate={handleNavigate} defaultCurrency={defaultCurrency} />
+        </ChunkErrorBoundary>
         <ChunkErrorBoundary key={activeTab}>
-        <Suspense fallback={activeTab === 'dashboard' ? <DashboardSkeleton /> : <ViewFallback />}>
-          {activeTab === 'dashboard' && (
-            <DashboardView user={user} onNavigate={handleNavigate} defaultCurrency={defaultCurrency} />
-          )}
+        <Suspense fallback={<ViewFallback />}>
           {activeTab === 'categories' && <CategoriesView user={user} onBack={() => setActiveTab('settings')} />}
           {activeTab === 'budgets' && <BudgetsView user={user} onOpenBudget={openBudget} onOpenGlobalBudget={() => setActiveTab('global-budget-detail')} />}
           {activeTab === 'budget-detail' && selectedBudget && (

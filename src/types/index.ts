@@ -37,7 +37,11 @@ export interface Expense {
 export type ExpenseListItem = Pick<
   Expense,
   'id' | 'amount' | 'description' | 'date' | 'category_id' | 'is_recurring'
->;
+> & {
+  /** Set when it was entered in another currency; the edit form needs both. */
+  original_currency?: string | null;
+  original_amount?: number | null;
+};
 
 export interface RecurringExpense {
   id: string;
