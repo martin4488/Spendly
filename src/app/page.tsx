@@ -88,6 +88,17 @@ function initialCurrency(): CurrencyCode {
   return (cached as CurrencyCode) || DEFAULT_CURRENCY;
 }
 
+/**
+ * Put last session's categories in memory so the add-expense picker has them
+ * from its first render. Must run *before* AppShell mounts, never from the auth
+ * events: those wait for auth-js to refresh an expired token over the network,
+ * i.e. on nearly every real launch, and the picker sat empty all that time.
+ */
+function primeCategoriesFromSnapshot(userId: string): void {
+  const snap = readDashboardCache(userId);
+  if (snap) primeCategories(userId, Array.from(buildCategoriesMapFromCache(snap.categories).values()));
+}
+
 export default function Home() {
   // Starts null so the first client render matches the server-rendered splash;
   // the layout effect below fills it in before the browser paints.
@@ -102,6 +113,7 @@ export default function Home() {
     if (!cached) return;
     const currency = initialCurrency();
     setDefaultCurrency(currency);
+    primeCategoriesFromSnapshot(cached.id);
     setBootData({ user: cached, currency });
     bootedRef.current = true;
   }, []);
@@ -125,12 +137,6 @@ export default function Home() {
       if (bootRunForUser === user.id) return;
       bootRunForUser = user.id;
 
-      // The in-memory category cache is empty until `get_boot_data` answers, and
-      // opening the app to add an expense is the most common launch — so the
-      // picker sat empty on the network. Paint last session's list meanwhile.
-      const snap = readDashboardCache(user.id);
-      if (snap) primeCategories(user.id, Array.from(buildCategoriesMapFromCache(snap.categories).values()));
-
       runUnifiedBoot(user).catch(console.error).finally(markBootSettled);
 
       prefetchRates().catch(console.error);
@@ -150,6 +156,7 @@ export default function Home() {
 
         const defaultCurr: CurrencyCode = initialCurrency();
         setDefaultCurrency(defaultCurr);
+        primeCategoriesFromSnapshot(user.id);
         setUnauthenticated(false);
         setBootData({ user, currency: defaultCurr });
       }

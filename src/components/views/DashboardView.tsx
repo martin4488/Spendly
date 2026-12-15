@@ -314,7 +314,7 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
       const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
       const chartStart = `${sixMonthsAgo.getFullYear()}-${String(sixMonthsAgo.getMonth() + 1).padStart(2, '0')}-01`;
 
-      const [{ data: rpcResult, error: rpcError }, map] = await Promise.all([
+      const [{ data: rpcResult, error: rpcError }, fetchedCats] = await Promise.all([
         supabase.rpc('get_dashboard_data', {
           p_user_id: user.id,
           p_recent_start: startStr,
@@ -322,6 +322,10 @@ export default function DashboardView({ user, onNavigate, defaultCurrency }: { u
         }),
         getCategories(user.id),
       ]);
+      // A failed category fetch resolves to an empty map. Keep the last known
+      // list: writing the empty one to the snapshot would leave the add-expense
+      // picker with nothing to paint on the next launch.
+      const map = fetchedCats.size > 0 ? fetchedCats : getCategoriesSync(user.id) ?? fetchedCats;
 
       let freshExpenses: ExpenseListItem[] = [];
       let freshTotals: Record<string, number> = {};

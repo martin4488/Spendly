@@ -70,7 +70,7 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=...
 **The add-expense modal is pre-mounted** ([LazyAddExpenseModal](src/components/LazyAddExpenseModal.tsx)): views render `<AddExpenseModal open={…}>` unconditionally, never `{show && <AddExpenseModal/>}`. Once the app is idle a hidden instance is mounted off-screen on its own compositor layer, so opening it for a new expense is a transform, not a mount (~45 ms → ~7 ms at 4× CPU with 80 categories). It's replaced on idle after each close; edits and opens before it's ready mount a fresh one as before. Don't hide it with `visibility`/`pointer-events` — they're inherited and restyle every tile on open.
 
 **Boot flow** ([src/app/page.tsx](src/app/page.tsx)):
-1. Reads `localStorage['spendly-auth']` synchronously to avoid a loading flash for returning users.
+1. Reads `localStorage['spendly-auth']` synchronously to avoid a loading flash for returning users. The same layout effect primes `categoryCache` from the dashboard snapshot — it can't wait for the auth events, which block on a network token refresh whenever the last launch was over an hour ago.
 2. Calls the `get_boot_data` Supabase RPC which returns user settings, recent expenses, monthly chart totals, and categories in one round-trip.
 3. Seeds the in-memory `categoryCache` and `dashboardCache` from the boot response.
 4. Calls `generate_recurring_expenses` RPC (throttled to once/day via localStorage).
